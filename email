@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+/**
+ * index.js
+ * Single-file Node.js script to check SPF, DMARC and (basic) DKIM TXT records for a domain.
+ *
+ * Usage:
+ *   node index.js example.com
+ *
+ * Notes:
+ * - Only performs DNS TXT record lookups (read-only, defensive).
+ * - Intended for lawful use: check domains you own or are authorized to test.
+ * - No exploitation, no credential harvesting.
+ */
+
+const dns = require('dns').promises;
+const util = require('util');
+
+async function getTxtRecords(name) {
+  try {
+    const records = await dns.resolveTxt(name);
+    // records is array of arrays; join fragments
+    return records.map(r => r.join('')).filter(Boolean);
+  } catch (err) {
+    if (err.code === 'ENOTFOUND' || err.code === 'ENODATA') return [];
+    throw err;
+  }
+}
+
+function parseSpf(txts) {
+  const spf = txts.find(t => t.toLowerCase().startsWith('v=spf1'));
+  if (!spf) return { present: false };
+  // Very basic parse: check for -all, ~all, ?all, +all
+  const allMatch = spf.match(/\b([~\-\+\?]all)\b/i);
+  return {
+    present: true,
+    raw: spf,
+    policy: allMatch ? allMatch[1] : 'none',
+    includes: (spf.match(/\binclude:([^\s]+)/gi) || []).map(s => s.split(':')[1]),
+  };
+}
+
+function parseDmarc(txts) {
+  // DMARC is at _dmarc.domain TXT with v=DMARC1
+  const dmarc = txts.find(t => t.toLowerCase().startsWith('v=dmarc1'));
+  if (!dmarc) return { present: false };
+  // Basic parse of tag=value pairs
+  const tags = {};
+  dmarc.split(';').map(p => p.trim()).forEach(part => {
+    if (!part) return;
+    const [k,v] = part.split('=');
+    if (k && v) tags[k.trim()] = v.trim();
+  });
+  return { present: true, raw: dmarc, tags };
+}
+
+async function findDkimSelectors(domain, sampleSelectors = ['default', 'selector1', 'selector', 'google']) {
+  // We cannot enumerate selectors reliably. Check a short list of common/likely selectors.
+  const found = [];
+  for (const sel of sampleSelectors) {
+    const name = `${sel}._domainkey.${domain}`;
+    const txts = await getTxtRecords(name);
+    if (txts.length) found.push({ selector: sel, txt: txts[0] });
+  }
+  return found;
+}
+
+async function checkDomain(domain) {
+  console.log(`\n== Email-Auth check for: ${domain} ==\n`);
+
+  // SPF - check domain root TXT records for v=spf1
+  const rootTxts = await getTxtRecords(domain);
+  const spf = parseSpf(rootTxts);
+  if (spf.present) {
+    console.log('SPF: PRESENT');
+    console.log(`  Raw: ${spf.raw}`);
+    console.log(`  Policy token (all): ${spf.policy}`);
+    if (spf.includes.length) console.log(`  Includes: ${spf.includes.join(', ')}`);
+  } else {
+    console.log('SPF: NOT FOUND on root TXT records');
+  }
+
+  // DMARC - check _dmarc.domain
+  const dmarcTxts = await getTxtRecords(`_dmarc.${domain}`);
+  const dmarc = parseDmarc(dmarcTxts);
+  if (dmarc.present) {
+    console.log('\nDMARC: PRESENT');
+    console.log(`  Raw: ${dmarc.raw}`);
+    console.log('  Parsed tags:');
+    for (const [k,v] of Object.entries(dmarc.tags)) {
+      console.log(`    ${k} = ${v}`);
+    }
+    // Helpful guidance
+    if (!dmarc.tags.p) console.log('  > Suggestion: add "p=" policy (none/quarantine/reject) for enforcement.');
+    if (!dmarc.tags.rua && !dmarc.tags.ruf) console.log('  > Suggestion: add "rua=" reporting to receive aggregate reports.');
+  } else {
+    console.log('\nDMARC: NOT FOUND at _dmarc.' + domain);
+  }
+
+  // DKIM - try common selectors (can't enumerate all)
+  console.log('\nDKIM: searching common selectors (this is limited — selectors vary):');
+  const dkimCandidates = await findDkimSelectors(domain, ['default', 'selector1', 'selector', 'google', 'mail', 's1']);
+  if (dkimCandidates.length) {
+    for (const c of dkimCandidates) {
+      console.log(`  Selector "${c.selector}" found: ${c.txt}`);
+    }
+  } else {
+    console.log('  No DKIM selectors found among common guesses. This does NOT prove absence — selectors may be nonstandard.');
+  }
+
+  // Additional advice
+  console.log('\nRecommendations:');
+  if (!spf.present) console.log(' - Implement SPF (publish a "v=spf1 ..." TXT record) to reduce spoofing.');
+  else if (spf.policy === '+all' || spf.policy === '?all') console.log(' - SPF policy looks permissive; consider using -all or ~all and testing carefully.');
+  if (!dmarc.present) console.log(' - Publish a DMARC record at _dmarc.<domain> to receive reports and enforce policy.');
+  console.log(' - Ensure DKIM is set for outbound mail; verify selectors used by your mail provider.');
+  console.log('\n(End of report)\n');
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length < 1) {
+    console.error('Usage: node index.js <domain>');
+    process.exit(2);
+  }
+  const domain = args[0].toLowerCase();
+  try {
+    await checkDomain(domain);
+  } catch (err) {
+    console.error('Error:', err && err.message ? err.message : err);
+    process.exit(1);
+  }
+}
+
+main();
